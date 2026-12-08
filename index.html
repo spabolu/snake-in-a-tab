@@ -1,0 +1,1730 @@
+<!--
+  snake-in-a-tab. Playable Snake rendered in the browser tab.
+  There is no game canvas on the page.
+
+  Rendering:
+    - <link rel="icon">  Draws onto an offscreen 32x32 pixel buffer (2x2 px per cell
+                         on a 16x16 board, or a letterboxed 24x4 strip in title mode).
+                         Dirty checking skips redundant PNG data-URL encodes.
+    - document.title     Encodes a Unicode Braille dot matrix (U+2800 to U+28FF,
+                         2x4 dots per glyph). U+2800 is non-collapsing whitespace, so
+                         the tab title keeps a steady width. Food blinks at about 4 Hz
+                         so you can tell it apart from the snake in monochrome Braille.
+
+  Controls:
+    Arrow keys or WASD   Steer and start with a 2-move turn queue. Never scrolls.
+    Space                Pause, resume, or start a new run.
+    R                    Reset the run.
+    1, 2, or 3           Select tab mode: 1 both (16x16), 2 favicon (16x16), 3 title (24x4).
+    X                    Switch between solid walls and wrap-around borders.
+    T (or Shift+D)       Switch between the dark theme and the paper theme.
+    P                    Show or hide the on-page peek mirror.
+
+  URL parameters:
+    ?mode=both|favicon|title   ?wrap   ?dark   ?peek
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>SNAKE IN A TAB</title>
+  <link id="tab-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230c0f12'/%3E%3Crect x='2' y='7' width='7' height='2' fill='%2322c55e'/%3E%3Crect x='11' y='7' width='2' height='2' fill='%23ff3b30'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #f6f5f0;
+      --surface: #efede6;
+      --ink: #141413;
+      --body: #57554f;
+      --dim: #8a877f;
+      --line: #dedbd2;
+      --dot-idle: #8a877f;
+      --dot-play: #2b6e3f;
+      --dot-warn: #9a6700;
+      --dot-over: #a63228;
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0e0e0e;
+      --surface: #171715;
+      --ink: #f2f1ec;
+      --body: #a09d95;
+      --dim: #5c5a54;
+      --line: #262523;
+      --dot-idle: #5c5a54;
+      --dot-play: #52b774;
+      --dot-warn: #d4a038;
+      --dot-over: #e05a4e;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      min-height: 100%;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      padding: 12px 20px 14px;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 720px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 1. Top tab pointer bar */
+    .tab-pointer {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+      text-align: center;
+    }
+
+    .pointer-line {
+      margin: 0;
+      font-size: 11.5px;
+      letter-spacing: 0.02em;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 1.2ch;
+      flex-wrap: wrap;
+    }
+
+    .arrow-up {
+      display: inline-block;
+      font-weight: 700;
+      color: var(--ink);
+      animation: nudgeUp 2.2s ease-in-out infinite;
+    }
+
+    .tab-pointer[data-state="playing"] .arrow-up {
+      animation-duration: 1.3s;
+    }
+
+    @keyframes nudgeUp {
+      0%, 100% {
+        transform: translateY(0);
+        opacity: 0.5;
+      }
+      50% {
+        transform: translateY(-3px);
+        opacity: 1;
+      }
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 2px 10px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface);
+      font-size: 11.5px;
+      color: var(--body);
+      line-height: 1.4;
+      transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dot-idle);
+      flex: 0 0 auto;
+    }
+
+    .status-pill[data-state="playing"] .status-dot {
+      background: var(--dot-play);
+      animation: pulseDot 1.4s ease-in-out infinite;
+    }
+
+    .status-pill[data-state="playing"] {
+      color: var(--ink);
+    }
+
+    .status-pill[data-state="paused"] .status-dot,
+    .status-pill[data-state="unfocused"] .status-dot {
+      background: var(--dot-warn);
+    }
+
+    .status-pill[data-state="unfocused"] {
+      color: var(--ink);
+      border-color: var(--dim);
+    }
+
+    .status-pill[data-state="gameover"] .status-dot {
+      background: var(--dot-over);
+    }
+
+    .status-pill[data-state="gameover"] {
+      color: var(--ink);
+    }
+
+    .status-pill[data-state="won"] .status-dot {
+      background: var(--dot-play);
+    }
+
+    .status-pill[data-state="won"] {
+      color: var(--ink);
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    /* 2. ASCII Header Lockup + editorial statement */
+    .masthead {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .lockup {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: clamp(6px, 1.48vw, 11.5px);
+      line-height: 1.18;
+      color: var(--ink);
+      white-space: pre;
+      overflow-x: auto;
+      text-align: center;
+      user-select: none;
+    }
+
+    .lockup .rule-dim {
+      color: var(--dim);
+    }
+
+    .statement {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .statement-lead {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .statement-body {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.52;
+      color: var(--body);
+    }
+
+    .statement-body code {
+      font-family: var(--mono);
+      font-size: 0.96em;
+      color: var(--ink);
+      background: var(--surface);
+      padding: 0 4px;
+      border-radius: 2px;
+      white-space: nowrap;
+    }
+
+    /* 3. Live Dotted-Leader Telemetry Block */
+    .telemetry {
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      padding: 9px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12px;
+    }
+
+    .tel-row {
+      display: flex;
+      align-items: baseline;
+      gap: 0.8ch;
+      line-height: 1.55;
+      min-width: 0;
+    }
+
+    .tel-label {
+      color: var(--body);
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+
+    .tel-dots {
+      flex: 1 1 0;
+      min-width: 2ch;
+      overflow: hidden;
+      white-space: nowrap;
+      color: var(--dim);
+      opacity: 0.65;
+      user-select: none;
+    }
+
+    .tel-dots::before {
+      content: "........................................................................................................................";
+      letter-spacing: 0.08em;
+    }
+
+    .tel-value {
+      color: var(--ink);
+      flex: 0 0 auto;
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    /* 4. Optional Peek Mirror (hidden by default) */
+    .peek-section {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      padding: 8px 12px 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .peek-section[hidden] {
+      display: none;
+    }
+
+    .peek-label {
+      font-size: 11px;
+      color: var(--dim);
+      letter-spacing: 0.01em;
+    }
+
+    .peek-board {
+      margin: 0;
+      padding: 4px 8px;
+      border: 1px solid var(--dim);
+      background: var(--bg);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.15;
+      letter-spacing: 0.04em;
+      color: var(--ink);
+      white-space: pre;
+      user-select: none;
+    }
+
+    .peek-board[data-wrap="true"] {
+      border-style: dashed;
+    }
+
+    /* 5. Interactive Key Legend */
+    .legend {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12px;
+    }
+
+    .legend-row {
+      display: grid;
+      grid-template-columns: 14.5ch 1fr;
+      align-items: baseline;
+      gap: 1.4ch;
+      line-height: 1.65;
+    }
+
+    .key-group {
+      display: inline-flex;
+      align-items: center;
+      color: var(--dim);
+      white-space: nowrap;
+    }
+
+    .key-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0 2px;
+      margin: 0;
+      font: inherit;
+      color: var(--ink);
+      cursor: pointer;
+      border-radius: 2px;
+      transition: background-color 110ms ease, color 110ms ease;
+    }
+
+    .key-btn:hover {
+      background: var(--surface);
+    }
+
+    .key-btn:focus-visible {
+      outline: 1px solid var(--ink);
+      outline-offset: 1px;
+    }
+
+    .key-btn-wrap {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0 3px;
+      margin: 0 -3px;
+      font: inherit;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: left;
+      border-radius: 2px;
+      display: inline-flex;
+      align-items: baseline;
+      gap: 0;
+      width: fit-content;
+      transition: background-color 110ms ease;
+    }
+
+    .key-btn-wrap:hover {
+      background: var(--surface);
+    }
+
+    .key-btn-wrap:focus-visible {
+      outline: 1px solid var(--ink);
+      outline-offset: 1px;
+    }
+
+    .key-bracket {
+      color: var(--dim);
+      white-space: pre;
+    }
+
+    .legend-desc {
+      color: var(--body);
+      min-width: 0;
+    }
+
+    .legend-desc .choice {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0 2px;
+      font: inherit;
+      color: var(--body);
+      cursor: pointer;
+      border-radius: 2px;
+    }
+
+    .legend-desc .choice:hover {
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .legend-desc .choice[aria-pressed="true"],
+    .legend-desc .is-active {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .legend-note {
+      color: var(--dim);
+    }
+
+    /* 6. Subtle footer rule */
+    .footer-rule {
+      margin: 0;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      font-size: 11px;
+      color: var(--dim);
+      text-align: center;
+      white-space: nowrap;
+      overflow-x: auto;
+    }
+
+    @media (max-width: 600px) {
+      body {
+        padding: 10px 14px 12px;
+      }
+
+      .legend-row {
+        grid-template-columns: 13ch 1fr;
+        gap: 1ch;
+      }
+
+      .tel-value {
+        white-space: normal;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .arrow-up,
+      .status-pill[data-state="playing"] .status-dot {
+        animation: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell" aria-label="Snake in a Tab">
+    <header class="tab-pointer" id="tab-pointer" data-state="idle">
+      <p class="pointer-line">
+        <span class="arrow-up" aria-hidden="true">↑</span>
+        <span>look up at this browser tab · there is no canvas on this page</span>
+        <span class="arrow-up" aria-hidden="true">↑</span>
+      </p>
+      <div class="status-pill" id="status-pill" data-state="idle" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-pill-text">ready · press any arrow key</span>
+      </div>
+    </header>
+
+    <section class="masthead" aria-label="Introduction">
+      <pre class="lockup" aria-label="Snake in a Tab"><span class="rule-dim">──────────────────────────────────  snake-in-a-tab  ──────────────────────────────────</span>
+
+   _____  _   __ ___     __ __  ______    ____ _   __    ___     ______ ___     ____
+  / ___/ / | / //   |   / //_/ / ____/   /  _// | / /   /   |   /_  __//   |   / __ )
+  \__ \ /  |/ // /| |  / ,&lt;   / __/      / / /  |/ /   / /| |    / /  / /| |  / __  |
+ ___/ // /|  // ___ | / /| | / /___    _/ / / /|  /   / ___ |   / /  / ___ | / /_/ /
+/____//_/ |_//_/  |_|/_/ |_|/_____/   /___//_/ |_/   /_/  |_|  /_/  /_/  |_|/_____/
+
+<span class="rule-dim">─  16×16 favicon · 2×4 braille title  ────────────────────────────────────  no page  ─</span></pre>
+
+      <div class="statement">
+        <p class="statement-lead">Keep your eyes on the tab bar. The tab is the screen.</p>
+        <p class="statement-body">A browser tab has only a 16×16 favicon and a line of text. Snake in a Tab draws the game onto <code>&lt;link rel="icon"&gt;</code> as a 32×32 pixel buffer and onto <code>document.title</code> as a Unicode Braille dot matrix.</p>
+      </div>
+    </section>
+
+    <section class="telemetry" aria-label="Live game telemetry">
+      <div class="tel-row">
+        <span class="tel-label">status</span>
+        <span class="tel-dots" aria-hidden="true"></span>
+        <span class="tel-value" id="tel-status">ready (press ↑ ↓ ← →)</span>
+      </div>
+      <div class="tel-row">
+        <span class="tel-label">score / best</span>
+        <span class="tel-dots" aria-hidden="true"></span>
+        <span class="tel-value" id="tel-score">00 / 00</span>
+      </div>
+      <div class="tel-row">
+        <span class="tel-label">tab medium</span>
+        <span class="tel-dots" aria-hidden="true"></span>
+        <span class="tel-value" id="tel-medium">16×16 favicon + braille radar [1]</span>
+      </div>
+      <div class="tel-row">
+        <span class="tel-label">arena</span>
+        <span class="tel-dots" aria-hidden="true"></span>
+        <span class="tel-value" id="tel-arena">16 × 16 · solid walls</span>
+      </div>
+      <div class="tel-row">
+        <span class="tel-label">heading / speed</span>
+        <span class="tel-dots" aria-hidden="true"></span>
+        <span class="tel-value" id="tel-heading">east · 6.9 ticks/s</span>
+      </div>
+    </section>
+
+    <section class="peek-section" id="peek-section" hidden aria-label="Optional peek mirror">
+      <div class="peek-label">[ peek mirror · cheating, the real screen is in the tab ↑ ]</div>
+      <pre class="peek-board" id="peek-board"></pre>
+    </section>
+
+    <section class="legend" aria-label="Controls">
+      <div class="legend-row">
+        <span class="key-group"><span class="key-bracket">[ </span><button type="button" class="key-btn" data-steer="UP" aria-label="Steer up">↑</button><button type="button" class="key-btn" data-steer="DOWN" aria-label="Steer down">↓</button><button type="button" class="key-btn" data-steer="LEFT" aria-label="Steer left">←</button><button type="button" class="key-btn" data-steer="RIGHT" aria-label="Steer right">→</button><span class="key-bracket"> ]</span></span>
+        <span class="legend-desc">steer &amp; start <span class="legend-note">(or wasd · never scrolls)</span></span>
+      </div>
+
+      <div class="legend-row">
+        <button type="button" class="key-btn-wrap" data-action="pause"><span class="key-bracket">[ </span>space<span class="key-bracket"> ]</span></button>
+        <span class="legend-desc">pause / resume <span class="legend-note">(or play again)</span></span>
+      </div>
+
+      <div class="legend-row">
+        <button type="button" class="key-btn-wrap" data-action="reset"><span class="key-bracket">[ </span>r<span class="key-bracket"> ]</span></button>
+        <span class="legend-desc">reset run</span>
+      </div>
+
+      <div class="legend-row">
+        <span class="key-group"><span class="key-bracket">[ </span><button type="button" class="key-btn" data-mode="both" aria-label="Tab mode 1: both">1</button> · <button type="button" class="key-btn" data-mode="favicon" aria-label="Tab mode 2: favicon">2</button> · <button type="button" class="key-btn" data-mode="title" aria-label="Tab mode 3: braille title">3</button><span class="key-bracket"> ]</span></span>
+        <span class="legend-desc">tab mode: <button type="button" class="choice" data-mode="both" aria-pressed="true">1 both</button> · <button type="button" class="choice" data-mode="favicon" aria-pressed="false">2 favicon 16×16</button> · <button type="button" class="choice" data-mode="title" aria-pressed="false">3 braille title 24×4</button></span>
+      </div>
+
+      <div class="legend-row">
+        <button type="button" class="key-btn-wrap" data-action="wrap"><span class="key-bracket">[ </span>x<span class="key-bracket"> ]</span></button>
+        <span class="legend-desc">border: <button type="button" class="choice" data-wrap="false" aria-pressed="true">walls</button> / <button type="button" class="choice" data-wrap="true" aria-pressed="false">wrap-around</button></span>
+      </div>
+
+      <div class="legend-row">
+        <button type="button" class="key-btn-wrap" data-action="theme"><span class="key-bracket">[ </span>t<span class="key-bracket"> ]</span></button>
+        <span class="legend-desc"><button type="button" class="choice" data-theme-set="dark" aria-pressed="false">dark</button> / <button type="button" class="choice" data-theme-set="light" aria-pressed="true">paper</button> theme</span>
+      </div>
+
+      <div class="legend-row">
+        <button type="button" class="key-btn-wrap" data-action="peek"><span class="key-bracket">[ </span>p<span class="key-bracket"> ]</span></button>
+        <span class="legend-desc">peek mirror <span class="legend-note" id="peek-hint">(off by default)</span></span>
+      </div>
+    </section>
+
+    <footer class="footer-rule">─  zero dependencies · ?dark · ?mode=title · ?wrap  ─</footer>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      // MARK: - Snake Engine & 2-Turn Queue
+
+      const DIRS = Object.freeze({
+        UP: Object.freeze({ x: 0, y: -1, name: "north" }),
+        DOWN: Object.freeze({ x: 0, y: 1, name: "south" }),
+        LEFT: Object.freeze({ x: -1, y: 0, name: "west" }),
+        RIGHT: Object.freeze({ x: 1, y: 0, name: "east" })
+      });
+
+      function createSnakeEngine({
+        width = 16,
+        height = 16,
+        wrap = false,
+        initialBest = 0,
+        rng = Math.random
+      } = {}) {
+        const MAX_QUEUE = 2;
+
+        function sanitizeDim(val, fallback) {
+          const n = Math.floor(Number(val));
+          return Number.isFinite(n) && n >= 1 ? n : fallback;
+        }
+
+        function normalizeDir(d) {
+          if (!d || typeof d !== "object") return null;
+          if (d === DIRS.UP || (d.x === 0 && d.y === -1)) return DIRS.UP;
+          if (d === DIRS.DOWN || (d.x === 0 && d.y === 1)) return DIRS.DOWN;
+          if (d === DIRS.LEFT || (d.x === -1 && d.y === 0)) return DIRS.LEFT;
+          if (d === DIRS.RIGHT || (d.x === 1 && d.y === 0)) return DIRS.RIGHT;
+          return null;
+        }
+
+        function isOpposite(a, b) {
+          return a.x + b.x === 0 && a.y + b.y === 0;
+        }
+
+        function computeTickMs(w, h, sc) {
+          const base = h <= 6 || w >= h * 2 ? 135 : 145;
+          const floor = 75;
+          return Math.max(floor, Math.round(base - sc * 2));
+        }
+
+        let boardWidth = sanitizeDim(width, 16);
+        let boardHeight = sanitizeDim(height, 16);
+        let wrapWalls = Boolean(wrap);
+        let best = Math.max(0, Math.floor(Number(initialBest) || 0));
+
+        let state = "idle";
+        let snake = [];
+        let dir = DIRS.RIGHT;
+        let turnQueue = [];
+        let food = null;
+        let score = 0;
+        let ticks = 0;
+
+        function buildInitialSnake(w, h) {
+          const len = Math.min(3, w);
+          const startY = Math.floor(h / 2);
+          const centerX = len === 3 ? Math.max(1, Math.floor((w - 1) / 2)) : Math.floor((w - 1) / 2);
+          const headX = len === 3 ? centerX + 1 : len - 1;
+          const segments = [];
+          for (let i = 0; i < len; i++) {
+            segments.push({ x: headX - i, y: startY });
+          }
+          return segments;
+        }
+
+        function spawnFood() {
+          const occupied = new Uint8Array(boardWidth * boardHeight);
+          for (let i = 0; i < snake.length; i++) {
+            occupied[snake[i].y * boardWidth + snake[i].x] = 1;
+          }
+          const empty = [];
+          for (let y = 0; y < boardHeight; y++) {
+            const rowOffset = y * boardWidth;
+            for (let x = 0; x < boardWidth; x++) {
+              if (!occupied[rowOffset + x]) {
+                empty.push({ x, y });
+              }
+            }
+          }
+          if (empty.length === 0) return null;
+          const raw = Math.floor(rng() * empty.length);
+          const idx = Math.min(empty.length - 1, Math.max(0, raw));
+          return empty[idx];
+        }
+
+        function initBoard() {
+          state = "idle";
+          dir = DIRS.RIGHT;
+          turnQueue = [];
+          score = 0;
+          ticks = 0;
+          snake = buildInitialSnake(boardWidth, boardHeight);
+          food = spawnFood();
+        }
+
+        function enqueueDirection(nextDir) {
+          const reference = turnQueue.length > 0 ? turnQueue[turnQueue.length - 1] : dir;
+          if (nextDir === reference || isOpposite(nextDir, reference)) {
+            return false;
+          }
+          if (turnQueue.length < MAX_QUEUE) {
+            turnQueue.push(nextDir);
+            return true;
+          }
+          return false;
+        }
+
+        function steer(rawDir) {
+          const nextDir = normalizeDir(rawDir);
+          if (!nextDir) return;
+
+          if (state === "idle") {
+            state = "playing";
+            if (nextDir === DIRS.LEFT) {
+              snake.reverse();
+              dir = DIRS.LEFT;
+              turnQueue = [];
+            } else if (nextDir === DIRS.RIGHT) {
+              dir = DIRS.RIGHT;
+              turnQueue = [];
+            } else {
+              // Queue a perpendicular first turn so a second pre-tick turn (for example, UP then LEFT)
+              // runs on tick 2 instead of reversing into snake[1] on tick 1.
+              dir = nextDir;
+              turnQueue = [nextDir];
+            }
+            return;
+          }
+
+          if (state === "paused") {
+            state = "playing";
+            enqueueDirection(nextDir);
+            return;
+          }
+
+          if (state === "playing") {
+            enqueueDirection(nextDir);
+          }
+        }
+
+        function step() {
+          if (state !== "playing") {
+            return { changed: false, event: "none" };
+          }
+
+          if (turnQueue.length > 0) {
+            dir = turnQueue.shift();
+          }
+
+          let nx = snake[0].x + dir.x;
+          let ny = snake[0].y + dir.y;
+
+          if (wrapWalls) {
+            nx = ((nx % boardWidth) + boardWidth) % boardWidth;
+            ny = ((ny % boardHeight) + boardHeight) % boardHeight;
+          } else if (nx < 0 || nx >= boardWidth || ny < 0 || ny >= boardHeight) {
+            state = "gameover";
+            return { changed: true, event: "die" };
+          }
+
+          const eating = food !== null && nx === food.x && ny === food.y;
+          const collisionLimit = eating ? snake.length : snake.length - 1;
+          for (let i = 0; i < collisionLimit; i++) {
+            if (snake[i].x === nx && snake[i].y === ny) {
+              state = "gameover";
+              return { changed: true, event: "die" };
+            }
+          }
+
+          snake.unshift({ x: nx, y: ny });
+          ticks += 1;
+
+          if (eating) {
+            score += 1;
+            if (score > best) {
+              best = score;
+            }
+            food = spawnFood();
+            if (food === null) {
+              state = "won";
+              return { changed: true, event: "win" };
+            }
+            return { changed: true, event: "eat" };
+          }
+
+          snake.pop();
+          return { changed: true, event: "move" };
+        }
+
+        function togglePause() {
+          if (state === "playing") {
+            state = "paused";
+          } else if (state === "paused") {
+            state = "playing";
+          }
+        }
+
+        function reset({ width: w, height: h, wrap: wr } = {}) {
+          if (w !== undefined) boardWidth = sanitizeDim(w, boardWidth);
+          if (h !== undefined) boardHeight = sanitizeDim(h, boardHeight);
+          if (wr !== undefined) wrapWalls = Boolean(wr);
+          initBoard();
+        }
+
+        function setWrap(bool) {
+          wrapWalls = Boolean(bool);
+        }
+
+        function resize(newWidth, newHeight) {
+          reset({ width: newWidth, height: newHeight });
+        }
+
+        function getState() {
+          const snakeCopy = Object.freeze(
+            snake.map((seg) => Object.freeze({ x: seg.x, y: seg.y }))
+          );
+          const foodCopy = food ? Object.freeze({ x: food.x, y: food.y }) : null;
+          return Object.freeze({
+            width: boardWidth,
+            height: boardHeight,
+            wrap: wrapWalls,
+            state,
+            snake: snakeCopy,
+            dir,
+            food: foodCopy,
+            score,
+            best,
+            ticks,
+            tickMs: computeTickMs(boardWidth, boardHeight, score)
+          });
+        }
+
+        initBoard();
+
+        return {
+          steer,
+          step,
+          togglePause,
+          reset,
+          setWrap,
+          resize,
+          getState
+        };
+      }
+
+      // MARK: - Unicode Braille Matrix (U+2800..U+28FF)
+
+      const BRAILLE_BASE = 0x2800;
+      const BRAILLE_DOT_BITS = [
+        [0x01, 0x02, 0x04, 0x40], // dx = 0, dy = 0..3
+        [0x08, 0x10, 0x20, 0x80]  // dx = 1, dy = 0..3
+      ];
+
+      const RAIL_WALL_LEFT = "\u2847";  // ⡇
+      const RAIL_WALL_RIGHT = "\u28B8"; // ⢸
+      const RAIL_WRAP = "\u22EE";       // ⋮
+
+      function buildPixelPredicate(gameState, foodBlinkOn) {
+        const snakeSet = new Set();
+        for (let i = 0; i < gameState.snake.length; i++) {
+          const seg = gameState.snake[i];
+          snakeSet.add(seg.x + "," + seg.y);
+        }
+        const food = gameState.food;
+        const showFood = Boolean(food && foodBlinkOn);
+
+        return function isLit(x, y) {
+          if (snakeSet.has(x + "," + y)) return true;
+          if (showFood && food.x === x && food.y === y) return true;
+          return false;
+        };
+      }
+
+      function computeTrackingWindowY0(gameState) {
+        const gridHeight = gameState.height;
+        if (gridHeight <= 4) return 0;
+        const maxY0 = gridHeight - 4;
+        const head = gameState.snake[0];
+        const headY = head ? head.y : Math.floor(gridHeight / 2);
+        const food = gameState.food;
+
+        // Center the 4-row band around the snake head. Bias upward by 1 row if food sits 2 rows above.
+        let y0 = headY - 1;
+        if (food && food.y === headY - 2) {
+          y0 = headY - 2;
+        }
+        if (y0 < 0) return 0;
+        if (y0 > maxY0) return maxY0;
+        return y0;
+      }
+
+      function encodeBrailleGrid(gridWidth, gridHeight, getPixel) {
+        const charCols = Math.ceil(gridWidth / 2);
+        const charRows = Math.ceil(gridHeight / 4);
+        const lines = [];
+
+        for (let rowBand = 0; rowBand < charRows; rowBand++) {
+          const baseY = rowBand * 4;
+          let line = "";
+          for (let col = 0; col < charCols; col++) {
+            const baseX = col * 2;
+            let mask = 0;
+            for (let dx = 0; dx < 2; dx++) {
+              const x = baseX + dx;
+              if (x >= gridWidth) continue;
+              const colBits = BRAILLE_DOT_BITS[dx];
+              for (let dy = 0; dy < 4; dy++) {
+                const y = baseY + dy;
+                if (y >= gridHeight) continue;
+                if (getPixel(x, y)) {
+                  mask |= colBits[dy];
+                }
+              }
+            }
+            line += String.fromCharCode(BRAILLE_BASE + mask);
+          }
+          lines.push(line);
+        }
+
+        return lines.join("\n");
+      }
+
+      function renderTitleText(gameState, opts) {
+        const mode = opts.mode;
+        const foodBlinkOn = Boolean(opts.foodBlinkOn);
+        const focused = Boolean(opts.focused);
+        const state = gameState.state;
+        const scoreStr = String(gameState.score);
+
+        if (!focused && state === "paused") {
+          return "\u23F8 focus & press \u2191\u2193\u2190\u2192 \u00B7 " + scoreStr;
+        }
+
+        if (mode === "favicon") {
+          if (state === "idle") return "\u2191\u2193\u2190\u2192 \u00B7 snake";
+          if (state === "paused") return "\u23F8 " + scoreStr + " \u00B7 snake";
+          if (state === "gameover") return "\u2715 " + scoreStr + " \u00B7 press R";
+          if (state === "won") return "\u2605 " + scoreStr + " \u00B7 clear";
+          return scoreStr + " \u00B7 snake";
+        }
+
+        const leftRail = gameState.wrap ? RAIL_WRAP : RAIL_WALL_LEFT;
+        const rightRail = gameState.wrap ? RAIL_WRAP : RAIL_WALL_RIGHT;
+        const isLit = buildPixelPredicate(gameState, foodBlinkOn);
+        const y0 = computeTrackingWindowY0(gameState);
+        const strip = encodeBrailleGrid(gameState.width, 4, (x, y) => isLit(x, y0 + y));
+
+        if (mode === "title") {
+          if (state === "gameover") {
+            return foodBlinkOn
+              ? leftRail + strip + rightRail + " \u2715 " + scoreStr
+              : leftRail + " GAME OVER \u00B7 " + scoreStr + " \u00B7 R " + rightRail;
+          }
+          if (state === "won") {
+            return foodBlinkOn
+              ? leftRail + strip + rightRail + " \u2605 " + scoreStr
+              : leftRail + " CLEAR \u00B7 " + scoreStr + " \u00B7 R " + rightRail;
+          }
+          if (state === "idle") {
+            return leftRail + strip + rightRail + " \u2191\u2193\u2190\u2192";
+          }
+          if (state === "paused") {
+            return leftRail + strip + rightRail + " " + scoreStr + " \u23F8";
+          }
+          return leftRail + strip + rightRail + " " + scoreStr;
+        }
+
+        // Default: 'both' mode (16x16 arena with 16x4 vertical Braille radar)
+        if (state === "idle") {
+          return leftRail + strip + rightRail + " \u2191\u2193\u2190\u2192 snake";
+        }
+        if (state === "paused") {
+          return leftRail + strip + rightRail + " \u23F8 " + scoreStr;
+        }
+        if (state === "gameover") {
+          return foodBlinkOn
+            ? leftRail + strip + rightRail + " \u2715 " + scoreStr
+            : leftRail + " GAME OVER " + rightRail + " " + scoreStr + " \u00B7 R";
+        }
+        if (state === "won") {
+          return foodBlinkOn
+            ? leftRail + strip + rightRail + " \u2605 " + scoreStr
+            : leftRail + " CLEAR " + rightRail + " " + scoreStr + " \u00B7 R";
+        }
+        return leftRail + strip + rightRail + " " + scoreStr;
+      }
+
+      function renderAsciiMirror(gameState, opts) {
+        const foodBlinkOn = Boolean(opts.foodBlinkOn);
+        const isLit = buildPixelPredicate(gameState, foodBlinkOn);
+        return encodeBrailleGrid(gameState.width, gameState.height, isLit);
+      }
+
+      // MARK: - Retina Favicon Pixel Buffer (32×32)
+
+      const PALETTE = {
+        bg: "#0c0f12",
+        bgOuter: "#06080a",
+        bgGameOver: "#2a0a0d",
+        bgOuterGameOver: "#190507",
+        borderWall: "#252d35",
+        borderWallDark: "#334155",
+        borderWrap: "#182026",
+        borderWrapDark: "#232e38",
+        borderGameOver: "#7f1d1d",
+        borderWrapGameOver: "#4c1115",
+        food: "#ff3b30",
+        foodBlink: "#ff6961",
+        head: "#d1fae5",
+        headSubtle: "#86efac",
+        headGameOver: "#fecaca",
+        bodyStart: [34, 197, 94],         // #22c55e
+        bodyEnd: [22, 163, 74],           // #16a34a
+        bodyGameOverStart: [248, 113, 113], // #f87171
+        bodyGameOverEnd: [220, 38, 38],   // #dc2626
+        pauseGlyph: "#94a3b8"
+      };
+
+      function lerpHex(rgbA, rgbB, t) {
+        const clamped = t < 0 ? 0 : t > 1 ? 1 : t;
+        const r = Math.round(rgbA[0] + (rgbB[0] - rgbA[0]) * clamped);
+        const g = Math.round(rgbA[1] + (rgbB[1] - rgbA[1]) * clamped);
+        const b = Math.round(rgbA[2] + (rgbB[2] - rgbA[2]) * clamped);
+        return "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
+      }
+
+      function drawFrameBorder(ctx, x, y, w, h, color, dashed) {
+        ctx.fillStyle = color;
+        if (!dashed) {
+          ctx.fillRect(x, y, w, 1);
+          ctx.fillRect(x, y + h - 1, w, 1);
+          ctx.fillRect(x, y, 1, h);
+          ctx.fillRect(x + w - 1, y, 1, h);
+          return;
+        }
+        for (let px = 0; px < w; px += 4) {
+          const segW = Math.min(2, w - px);
+          ctx.fillRect(x + px, y, segW, 1);
+          ctx.fillRect(x + px, y + h - 1, segW, 1);
+        }
+        for (let py = 0; py < h; py += 4) {
+          const segH = Math.min(2, h - py);
+          ctx.fillRect(x, y + py, 1, segH);
+          ctx.fillRect(x + w - 1, y + py, 1, segH);
+        }
+      }
+
+      function buildCanvasKey(gameState, mode, foodBlinkOn, dark) {
+        const food = gameState.food;
+        const foodKey = food ? food.x + "," + food.y : "-";
+        let snakeKey = "";
+        for (let i = 0; i < gameState.snake.length; i++) {
+          const seg = gameState.snake[i];
+          if (i > 0) snakeKey += ";";
+          snakeKey += seg.x + "," + seg.y;
+        }
+        return (
+          gameState.state + "|" +
+          mode + "|" +
+          gameState.width + "x" + gameState.height + "|" +
+          (gameState.wrap ? "1" : "0") + "|" +
+          (foodBlinkOn ? "1" : "0") + "|" +
+          (dark ? "1" : "0") + "|" +
+          foodKey + "|" +
+          snakeKey
+        );
+      }
+
+      function createTabRenderer({ dark = false } = {}) {
+        let isDark = Boolean(dark);
+
+        function ensureFaviconLink() {
+          let target = null;
+          const links = document.querySelectorAll("link");
+          for (let i = 0; i < links.length; i++) {
+            const el = links[i];
+            const rel = String(el.rel || "").toLowerCase();
+            if (rel.split(/\s+/).indexOf("icon") === -1) continue;
+            if (el.id === "tab-favicon" && !target) {
+              target = el;
+            } else if (el.parentNode) {
+              el.parentNode.removeChild(el);
+            }
+          }
+          if (!target) {
+            target = document.createElement("link");
+            target.id = "tab-favicon";
+            document.head.appendChild(target);
+          }
+          target.rel = "icon";
+          target.type = "image/png";
+          return target;
+        }
+
+        const link = ensureFaviconLink();
+        const canvas = document.createElement("canvas");
+        canvas.width = 32;
+        canvas.height = 32;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.imageSmoothingEnabled = false;
+        }
+
+        let lastCanvasKey = "";
+
+        function drawCanvas(gameState, mode, foodBlinkOn) {
+          if (!ctx) return;
+
+          const gridW = gameState.width;
+          const gridH = gameState.height;
+          const state = gameState.state;
+          const wrap = gameState.wrap;
+          const isGameOver = state === "gameover";
+          const isPaused = state === "paused";
+          const snake = gameState.snake;
+          const food = gameState.food;
+
+          const screenBg = isGameOver ? PALETTE.bgGameOver : PALETTE.bg;
+          const outerBg = isGameOver ? PALETTE.bgOuterGameOver : PALETTE.bgOuter;
+          const borderColor = isGameOver
+            ? (wrap ? PALETTE.borderWrapGameOver : PALETTE.borderGameOver)
+            : wrap
+              ? (isDark ? PALETTE.borderWrapDark : PALETTE.borderWrap)
+              : (isDark ? PALETTE.borderWallDark : PALETTE.borderWall);
+
+          const isWideStrip = mode === "title" || (gridW === 24 && gridH === 4);
+
+          let originX = 0;
+          let originY = 0;
+          let cellW = 2;
+          let cellH = 2;
+
+          if (isWideStrip) {
+            // Letterboxed 24x4 strip centered inside the 32x32 Retina icon (24x8 active px)
+            cellW = 1;
+            cellH = 2;
+            originX = Math.floor((32 - gridW * cellW) / 2);
+            originY = Math.floor((32 - gridH * cellH) / 2);
+
+            ctx.fillStyle = outerBg;
+            ctx.fillRect(0, 0, 32, 32);
+            drawFrameBorder(
+              ctx, 0, 0, 32, 32,
+              isGameOver ? PALETTE.borderWrapGameOver : PALETTE.borderWrap,
+              false
+            );
+
+            const vpW = gridW * cellW;
+            const vpH = gridH * cellH;
+            drawFrameBorder(ctx, originX - 1, originY - 1, vpW + 2, vpH + 2, borderColor, wrap);
+            ctx.fillStyle = screenBg;
+            ctx.fillRect(originX, originY, vpW, vpH);
+          } else {
+            cellW = Math.max(1, Math.floor(32 / gridW));
+            cellH = Math.max(1, Math.floor(32 / gridH));
+            originX = Math.floor((32 - gridW * cellW) / 2);
+            originY = Math.floor((32 - gridH * cellH) / 2);
+
+            ctx.fillStyle = screenBg;
+            ctx.fillRect(0, 0, 32, 32);
+            drawFrameBorder(ctx, 0, 0, 32, 32, borderColor, wrap);
+          }
+
+          if (food && food.x >= 0 && food.x < gridW && food.y >= 0 && food.y < gridH) {
+            ctx.fillStyle = foodBlinkOn ? PALETTE.foodBlink : PALETTE.food;
+            ctx.fillRect(originX + food.x * cellW, originY + food.y * cellH, cellW, cellH);
+          }
+
+          const bodyStart = isGameOver ? PALETTE.bodyGameOverStart : PALETTE.bodyStart;
+          const bodyEnd = isGameOver ? PALETTE.bodyGameOverEnd : PALETTE.bodyEnd;
+          const headColor = isGameOver
+            ? PALETTE.headGameOver
+            : isPaused
+              ? PALETTE.headSubtle
+              : PALETTE.head;
+
+          // Draw tail to head so the head always sits on top
+          for (let i = snake.length - 1; i >= 0; i--) {
+            const seg = snake[i];
+            if (seg.x < 0 || seg.x >= gridW || seg.y < 0 || seg.y >= gridH) continue;
+            if (i === 0) {
+              ctx.fillStyle = headColor;
+            } else {
+              const t = snake.length <= 2 ? 0 : (i - 1) / (snake.length - 2);
+              ctx.fillStyle = lerpHex(bodyStart, bodyEnd, t);
+            }
+            ctx.fillRect(originX + seg.x * cellW, originY + seg.y * cellH, cellW, cellH);
+          }
+
+          if (isPaused) {
+            ctx.fillStyle = PALETTE.pauseGlyph;
+            ctx.fillRect(26, 2, 1, 4);
+            ctx.fillRect(29, 2, 1, 4);
+          }
+        }
+
+        function render(gameState, opts) {
+          const mode = opts.mode;
+          const foodBlinkOn = Boolean(opts.foodBlinkOn);
+          const canvasKey = buildCanvasKey(gameState, mode, foodBlinkOn, isDark);
+
+          if (canvasKey !== lastCanvasKey) {
+            drawCanvas(gameState, mode, foodBlinkOn);
+            link.href = canvas.toDataURL("image/png");
+            lastCanvasKey = canvasKey;
+          }
+
+          const nextTitle = renderTitleText(gameState, opts);
+          if (document.title !== nextTitle) {
+            document.title = nextTitle;
+          }
+        }
+
+        function setDark(nextDark) {
+          isDark = Boolean(nextDark);
+        }
+
+        return { render, setDark };
+      }
+
+      // MARK: - Editorial Sheet & Telemetry
+
+      const STORAGE_BEST_KEY = "snake-in-a-tab:best";
+      const BLINK_INTERVAL_MS = 240;
+      const DEATH_LOCK_MS = 450;
+      const VALID_MODES = new Set(["both", "favicon", "title"]);
+      const MEDIUM_LABELS = {
+        both: "16×16 favicon + braille radar [1]",
+        favicon: "16×16 favicon only [2]",
+        title: "braille title 24×4 only [3]"
+      };
+
+      const el = {
+        tabPointer: document.getElementById("tab-pointer"),
+        statusPill: document.getElementById("status-pill"),
+        statusPillText: document.getElementById("status-pill-text"),
+        telStatus: document.getElementById("tel-status"),
+        telScore: document.getElementById("tel-score"),
+        telMedium: document.getElementById("tel-medium"),
+        telArena: document.getElementById("tel-arena"),
+        telHeading: document.getElementById("tel-heading"),
+        peekSection: document.getElementById("peek-section"),
+        peekBoard: document.getElementById("peek-board"),
+        peekHint: document.getElementById("peek-hint")
+      };
+
+      function dimsForMode(mode) {
+        return mode === "title"
+          ? { width: 24, height: 4 }
+          : { width: 16, height: 16 };
+      }
+
+      function parseBoolParam(params, key) {
+        if (!params.has(key)) return false;
+        const val = (params.get(key) || "").trim().toLowerCase();
+        if (val === "0" || val === "false" || val === "no" || val === "off") return false;
+        return true;
+      }
+
+      function readInitialConfig() {
+        const params = new URLSearchParams(window.location.search);
+        const rawMode = (params.get("mode") || "").trim().toLowerCase();
+        return {
+          dark: parseBoolParam(params, "dark"),
+          mode: VALID_MODES.has(rawMode) ? rawMode : "both",
+          wrap: parseBoolParam(params, "wrap"),
+          peek: parseBoolParam(params, "peek")
+        };
+      }
+
+      function readStoredBest() {
+        try {
+          const n = Number(window.localStorage.getItem(STORAGE_BEST_KEY));
+          return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+        } catch {
+          return 0;
+        }
+      }
+
+      function writeStoredBest(score) {
+        try {
+          window.localStorage.setItem(STORAGE_BEST_KEY, String(score));
+        } catch {
+          // Ignore storage restrictions in private contexts
+        }
+      }
+
+      function pad2(n) {
+        const num = Math.max(0, Number(n) || 0);
+        return num < 10 ? "0" + num : String(num);
+      }
+
+      const ui = {
+        ...readInitialConfig(),
+        best: readStoredBest(),
+        windowFocused: document.hasFocus() && !document.hidden,
+        autoPaused: false,
+        foodBlinkOn: true,
+        deathLockUntil: 0,
+        tickTimer: null,
+        blinkTimer: null
+      };
+
+      const engine = createSnakeEngine({
+        ...dimsForMode(ui.mode),
+        wrap: ui.wrap,
+        initialBest: ui.best
+      });
+
+      const renderer = createTabRenderer({ dark: ui.dark });
+
+      function getRenderOpts() {
+        return {
+          mode: ui.mode,
+          foodBlinkOn: ui.foodBlinkOn,
+          focused: ui.windowFocused
+        };
+      }
+
+      function renderTabAndPeek(snap) {
+        const opts = getRenderOpts();
+        renderer.render(snap, opts);
+        if (ui.peek) {
+          el.peekBoard.setAttribute("data-wrap", String(snap.wrap));
+          el.peekBoard.textContent = renderAsciiMirror(snap, opts);
+        }
+      }
+
+      function applyTheme() {
+        if (ui.dark) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+        }
+        renderer.setDark(ui.dark);
+        document.querySelectorAll("[data-theme-set]").forEach((btn) => {
+          const isDarkBtn = btn.getAttribute("data-theme-set") === "dark";
+          btn.setAttribute("aria-pressed", String(isDarkBtn === ui.dark));
+        });
+      }
+
+      function applyMode() {
+        document.querySelectorAll(".choice[data-mode]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.getAttribute("data-mode") === ui.mode));
+        });
+        document.querySelectorAll(".key-btn[data-mode]").forEach((btn) => {
+          btn.classList.toggle("is-active", btn.getAttribute("data-mode") === ui.mode);
+        });
+      }
+
+      function applyWrap() {
+        engine.setWrap(ui.wrap);
+        document.querySelectorAll(".choice[data-wrap]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String((btn.getAttribute("data-wrap") === "true") === ui.wrap));
+        });
+      }
+
+      function renderAll() {
+        const snap = engine.getState();
+        const status = snap.state;
+        const best = Math.max(ui.best, snap.best);
+        if (best > ui.best) {
+          ui.best = best;
+          writeStoredBest(ui.best);
+        }
+
+        const tps = (1000 / snap.tickMs).toFixed(1);
+
+        let pillState = status;
+        let pillText = "ready · press any arrow key";
+        let telStatusText = "ready (press ↑ ↓ ← →)";
+
+        if (!ui.windowFocused) {
+          pillState = "unfocused";
+          pillText = "window unfocused · click page to steer";
+          telStatusText = ui.autoPaused
+            ? "paused · click page to resume"
+            : "unfocused · click page to steer";
+        } else if (status === "playing") {
+          pillState = "playing";
+          pillText = "playing · look up ↑";
+          telStatusText = "playing · look up ↑";
+        } else if (status === "paused") {
+          pillState = "paused";
+          pillText = ui.autoPaused
+            ? "paused · press ↑↓←→ or space to resume"
+            : "paused · press space to resume";
+          telStatusText = ui.autoPaused
+            ? "paused (press ↑ ↓ ← → to resume)"
+            : "paused (press space)";
+        } else if (status === "gameover") {
+          pillState = "gameover";
+          pillText = "game over · press R or ↑↓←→";
+          telStatusText = "game over (press r or space)";
+        } else if (status === "won") {
+          pillState = "won";
+          pillText = "board cleared · press R or ↑↓←→";
+          telStatusText = "board cleared (press r or space)";
+        }
+
+        el.tabPointer.setAttribute("data-state", pillState);
+        el.statusPill.setAttribute("data-state", pillState);
+        el.statusPillText.textContent = pillText;
+
+        el.telStatus.textContent = telStatusText;
+        el.telScore.textContent = pad2(snap.score) + " / " + pad2(best);
+        el.telMedium.textContent = MEDIUM_LABELS[ui.mode];
+        el.telArena.textContent = snap.width + " × " + snap.height + " · " + (snap.wrap ? "wrap-around" : "solid walls");
+        el.telHeading.textContent = snap.dir.name + " · " + tps + " ticks/s";
+
+        el.peekSection.hidden = !ui.peek;
+        el.peekHint.textContent = ui.peek ? "(on · press p to hide)" : "(off by default)";
+
+        renderTabAndPeek(snap);
+      }
+
+      // MARK: - Keyboard, Focus & Run Loop
+
+      function clearTickTimer() {
+        if (ui.tickTimer !== null) {
+          window.clearTimeout(ui.tickTimer);
+          ui.tickTimer = null;
+        }
+      }
+
+      function scheduleTick() {
+        clearTickTimer();
+        const snap = engine.getState();
+        if (snap.state !== "playing") return;
+
+        ui.tickTimer = window.setTimeout(() => {
+          ui.tickTimer = null;
+          if (engine.getState().state !== "playing") return;
+          const result = engine.step();
+          ui.foodBlinkOn = true;
+          if (result.event === "die" || result.event === "win") {
+            ui.deathLockUntil = Date.now() + DEATH_LOCK_MS;
+          }
+          renderAll();
+          scheduleTick();
+        }, snap.tickMs);
+      }
+
+      function startBlinkLoop() {
+        if (ui.blinkTimer !== null || document.hidden) return;
+        ui.blinkTimer = window.setInterval(() => {
+          if (document.hidden) return;
+          ui.foodBlinkOn = !ui.foodBlinkOn;
+          renderTabAndPeek(engine.getState());
+        }, BLINK_INTERVAL_MS);
+      }
+
+      function stopBlinkLoop() {
+        if (ui.blinkTimer !== null) {
+          window.clearInterval(ui.blinkTimer);
+          ui.blinkTimer = null;
+        }
+      }
+
+      function steerDirection(dir) {
+        const status = engine.getState().state;
+
+        if (status === "gameover" || status === "won") {
+          // Brief cooldown so rapid taps right at collision don't skip the Game Over frame.
+          if (Date.now() < ui.deathLockUntil) return;
+          ui.deathLockUntil = 0;
+          ui.autoPaused = false;
+          engine.reset({ wrap: ui.wrap });
+          engine.steer(dir);
+        } else {
+          ui.autoPaused = false;
+          engine.steer(dir);
+        }
+
+        ui.foodBlinkOn = true;
+        renderAll();
+        if (ui.tickTimer === null) {
+          scheduleTick();
+        }
+      }
+
+      function togglePauseOrRestart() {
+        const status = engine.getState().state;
+
+        if (status === "gameover" || status === "won") {
+          ui.deathLockUntil = 0;
+          ui.autoPaused = false;
+          engine.reset({ wrap: ui.wrap });
+          engine.steer(DIRS.RIGHT);
+          ui.foodBlinkOn = true;
+          renderAll();
+          scheduleTick();
+          return;
+        }
+
+        if (status === "idle") {
+          ui.autoPaused = false;
+          engine.steer(DIRS.RIGHT);
+          ui.foodBlinkOn = true;
+          renderAll();
+          scheduleTick();
+          return;
+        }
+
+        if (status === "playing") {
+          ui.autoPaused = false;
+          engine.togglePause();
+          clearTickTimer();
+          renderAll();
+          return;
+        }
+
+        if (status === "paused") {
+          ui.autoPaused = false;
+          engine.togglePause();
+          ui.foodBlinkOn = true;
+          renderAll();
+          scheduleTick();
+        }
+      }
+
+      function resetRun() {
+        clearTickTimer();
+        ui.deathLockUntil = 0;
+        ui.autoPaused = false;
+        ui.foodBlinkOn = true;
+        engine.reset({ wrap: ui.wrap });
+        renderAll();
+      }
+
+      function setMode(nextMode) {
+        if (!VALID_MODES.has(nextMode) || nextMode === ui.mode) return;
+        const prevDims = dimsForMode(ui.mode);
+        const nextDims = dimsForMode(nextMode);
+        ui.mode = nextMode;
+
+        if (prevDims.width !== nextDims.width || prevDims.height !== nextDims.height) {
+          clearTickTimer();
+          ui.deathLockUntil = 0;
+          ui.autoPaused = false;
+          ui.foodBlinkOn = true;
+          engine.resize(nextDims.width, nextDims.height);
+        }
+
+        applyMode();
+        renderAll();
+      }
+
+      function setWrap(wrap) {
+        ui.wrap = Boolean(wrap);
+        applyWrap();
+        renderAll();
+      }
+
+      function toggleTheme(forceDark) {
+        ui.dark = typeof forceDark === "boolean" ? forceDark : !ui.dark;
+        applyTheme();
+        renderAll();
+      }
+
+      function togglePeek() {
+        ui.peek = !ui.peek;
+        renderAll();
+      }
+
+      const ARROW_MAP = {
+        ArrowUp: DIRS.UP,
+        ArrowDown: DIRS.DOWN,
+        ArrowLeft: DIRS.LEFT,
+        ArrowRight: DIRS.RIGHT
+      };
+
+      const WASD_MAP = {
+        w: DIRS.UP,
+        a: DIRS.LEFT,
+        s: DIRS.DOWN,
+        d: DIRS.RIGHT
+      };
+
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+          const key = e.key;
+          const isArrow = Object.prototype.hasOwnProperty.call(ARROW_MAP, key);
+          const isSpace = key === " " || e.code === "Space";
+
+          if (isArrow || isSpace) {
+            e.preventDefault();
+          }
+
+          if (e.repeat) return;
+
+          if (isArrow) {
+            ui.windowFocused = true;
+            steerDirection(ARROW_MAP[key]);
+            return;
+          }
+
+          if (isSpace) {
+            ui.windowFocused = true;
+            togglePauseOrRestart();
+            return;
+          }
+
+          if (key === "Enter") {
+            const status = engine.getState().state;
+            if (status === "gameover" || status === "won") {
+              e.preventDefault();
+              ui.windowFocused = true;
+              togglePauseOrRestart();
+            }
+            return;
+          }
+
+          // Silent Shift+D alias for the theme toggle. Lowercase d always steers east.
+          if (key === "D" && e.shiftKey) {
+            toggleTheme();
+            return;
+          }
+
+          const lower = key.toLowerCase();
+
+          if (Object.prototype.hasOwnProperty.call(WASD_MAP, lower)) {
+            ui.windowFocused = true;
+            steerDirection(WASD_MAP[lower]);
+            return;
+          }
+
+          if (lower === "t") {
+            toggleTheme();
+          } else if (lower === "r") {
+            resetRun();
+          } else if (key === "1") {
+            setMode("both");
+          } else if (key === "2") {
+            setMode("favicon");
+          } else if (key === "3") {
+            setMode("title");
+          } else if (lower === "x") {
+            setWrap(!ui.wrap);
+          } else if (lower === "p") {
+            togglePeek();
+          }
+        },
+        { passive: false }
+      );
+
+      function handleBlur() {
+        ui.windowFocused = false;
+        if (engine.getState().state === "playing") {
+          engine.togglePause();
+          ui.autoPaused = true;
+          clearTickTimer();
+        }
+        renderAll();
+      }
+
+      function handleFocus() {
+        ui.windowFocused = !document.hidden;
+        if (!document.hidden) startBlinkLoop();
+        renderAll();
+      }
+
+      window.addEventListener("blur", handleBlur);
+      window.addEventListener("focus", handleFocus);
+      window.addEventListener("pointerdown", () => {
+        if (!ui.windowFocused) {
+          ui.windowFocused = true;
+          renderAll();
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopBlinkLoop();
+          handleBlur();
+        } else {
+          startBlinkLoop();
+          if (document.hasFocus()) {
+            handleFocus();
+          }
+        }
+      });
+
+      // Interactive legend click controls
+      document.querySelectorAll("[data-steer]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.blur();
+          const dirKey = btn.getAttribute("data-steer");
+          if (dirKey && DIRS[dirKey]) steerDirection(DIRS[dirKey]);
+        });
+      });
+
+      document.querySelectorAll("[data-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.blur();
+          const action = btn.getAttribute("data-action");
+          if (action === "pause") togglePauseOrRestart();
+          else if (action === "reset") resetRun();
+          else if (action === "wrap") setWrap(!ui.wrap);
+          else if (action === "theme") toggleTheme();
+          else if (action === "peek") togglePeek();
+        });
+      });
+
+      document.querySelectorAll("[data-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.blur();
+          setMode(btn.getAttribute("data-mode"));
+        });
+      });
+
+      document.querySelectorAll("[data-wrap]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.blur();
+          setWrap(btn.getAttribute("data-wrap") === "true");
+        });
+      });
+
+      document.querySelectorAll("[data-theme-set]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.blur();
+          toggleTheme(btn.getAttribute("data-theme-set") === "dark");
+        });
+      });
+
+      applyTheme();
+      applyMode();
+      applyWrap();
+      renderAll();
+      startBlinkLoop();
+    })();
+  </script>
+</body>
+</html>
